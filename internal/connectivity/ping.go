@@ -46,20 +46,24 @@ type HostPingResult struct {
 	Duration time.Duration
 }
 
+const mdnsLookupTimeout = 2 * time.Second
+
 // PingManager manages SSH connectivity checks for multiple hosts
 type PingManager struct {
-	results    map[string]*HostPingResult
-	mutex      sync.RWMutex
-	timeout    time.Duration
-	configFile string
+	results      map[string]*HostPingResult
+	mutex        sync.RWMutex
+	timeout      time.Duration
+	configFile   string
+	mdnsResolver func(ctx context.Context, name string, out chan<- string) error
 }
 
 // NewPingManager creates a new ping manager with the specified timeout
 func NewPingManager(timeout time.Duration, configFile string) *PingManager {
 	return &PingManager{
-		results:    make(map[string]*HostPingResult),
-		timeout:    timeout,
-		configFile: configFile,
+		results:      make(map[string]*HostPingResult),
+		timeout:      timeout,
+		configFile:   configFile,
+		mdnsResolver: resolveMDNS,
 	}
 }
 
@@ -127,8 +131,7 @@ func (pm *PingManager) PingHost(ctx context.Context, host config.SSHHost) *HostP
 	defer cancel()
 
 	// Try to establish a TCP connection first (faster than SSH handshake)
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(pingCtx, "tcp", net.JoinHostPort(hostname, port))
+	conn, err := pm.dialHost(pingCtx, hostname, port)
 	if err != nil {
 		duration := time.Since(start)
 		pm.updateStatus(host.Name, StatusOffline, err, duration)
@@ -269,4 +272,96 @@ func isConnectionError(err error) bool {
 	}
 
 	return false
+}
+
+// dialHost connects to hostname:port, racing standard DNS with pure-Go mDNS for .local hosts
+// so static CGO_ENABLED=0 builds can still reach mDNS-advertised hosts.
+func (pm *PingManager) dialHost(ctx context.Context, hostname, port string) (net.Conn, error) {
+	dialer := &net.Dialer{}
+	if !isMDNSHostname(hostname) {
+		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(hostname, port))
+	}
+
+	resolver := pm.mdnsResolver
+	if resolver == nil {
+		resolver = resolveMDNS
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg      sync.WaitGroup
+		winOnce sync.Once
+		winCh   = make(chan net.Conn, 1)
+		errMu   sync.Mutex
+		lastErr error
+	)
+
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		lastErr = err
+		errMu.Unlock()
+	}
+
+	tryDial := func(addr string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := dialer.DialContext(raceCtx, "tcp", addr)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			won := false
+			winOnce.Do(func() {
+				won = true
+				cancel()
+				winCh <- conn
+			})
+			if !won {
+				_ = conn.Close()
+			}
+		}()
+	}
+
+	tryDial(net.JoinHostPort(hostname, port))
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mdnsCtx, mdnsCancel := context.WithTimeout(raceCtx, mdnsLookupTimeout)
+		defer mdnsCancel()
+
+		addrs := make(chan string, 4)
+		go func() {
+			defer close(addrs)
+			recordErr(resolver(mdnsCtx, hostname, addrs))
+		}()
+
+		seen := make(map[string]struct{})
+		for ip := range addrs {
+			if _, dup := seen[ip]; dup {
+				continue
+			}
+			seen[ip] = struct{}{}
+			tryDial(net.JoinHostPort(ip, port))
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(winCh)
+	}()
+
+	if conn, ok := <-winCh; ok {
+		return conn, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("failed to resolve or connect to %s:%s", hostname, port)
 }
